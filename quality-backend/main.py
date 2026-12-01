@@ -22,6 +22,7 @@ load_dotenv(os.getenv("QUALITY_ENV_FILE") or Path(__file__).with_name(".env"))
 APP_MODE = os.getenv("APP_MODE", "local").strip().lower()
 if APP_MODE not in {"local", "public"}:
     raise RuntimeError("APP_MODE must be 'local' or 'public'")
+PUBLIC_WRITES = os.getenv("PUBLIC_WRITES", "false").strip().lower() in {"1", "true", "yes"}
 
 required = ("DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT", "DB_NAME")
 missing = [key for key in required if not os.getenv(key)]
@@ -50,9 +51,7 @@ if github_pages_origin:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
-    # GitHub Pages has a per-repository origin. Set GITHUB_PAGES_ORIGIN to
-    # the exact origin to turn off this fallback and keep the allow-list narrow.
-    allow_origin_regex=None if github_pages_origin else r"^https://[A-Za-z0-9-]+\.github\.io$",
+    allow_origin_regex=None,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Token"],
@@ -109,7 +108,9 @@ async def request_safety(request: Request, call_next):
         request.url.path == "/api/defects"
         or (request.method == "PATCH" and request.url.path.startswith("/api/measures/") and request.url.path.endswith("/status"))
     )
-    if is_write and (APP_MODE == "public" or not local_request):
+    if is_write and not (APP_MODE == "public" and PUBLIC_WRITES) and (
+        APP_MODE == "public" or not local_request
+    ):
         expected = os.getenv("WRITE_API_TOKEN", "")
         supplied = request.headers.get("X-API-Token", "")
         if not expected:
@@ -139,8 +140,10 @@ async def safe_validation_error(request: Request, exc: RequestValidationError):
 
 
 def require_write_access(request: Request) -> None:
-    """Permit loopback development; public writes require a server-side token."""
+    """Allow explicitly enabled public demo writes, otherwise require a token."""
     hostname = (request.url.hostname or "").lower()
+    if APP_MODE == "public" and PUBLIC_WRITES:
+        return
     if APP_MODE == "local" and hostname in {"localhost", "127.0.0.1", "::1"}:
         return
     expected = os.getenv("WRITE_API_TOKEN", "")
