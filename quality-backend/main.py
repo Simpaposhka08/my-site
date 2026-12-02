@@ -124,7 +124,10 @@ async def request_safety(request: Request, call_next):
                 return JSONResponse({"detail": "Request body too large"}, status_code=413)
         except ValueError:
             return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
-    return await call_next(request)
+    response = await call_next(request)
+    if request.method == "GET" and request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
 
 
 @app.exception_handler(Exception)
@@ -158,13 +161,22 @@ class DefectInput(BaseModel):
     defect_type_id: int = Field(gt=0)
     operation_id: int = Field(gt=0)
     part_code: str = Field(min_length=1, max_length=100)
-    hours_lost: Decimal = Field(gt=0, le=100000, max_digits=10, decimal_places=2)
+    hours_lost: Decimal = Field(ge=Decimal("0.1"), le=100000, max_digits=10, decimal_places=1)
     is_repeat: bool = False
     reops_count: int | None = Field(default=None, ge=0, le=100000)
     defect_date: date | None = None
 
 
 class StatusInput(BaseModel):
+    status_id: int = Field(gt=0)
+
+
+class MeasureInput(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    cause_id: int = Field(gt=0)
+    area_id: int = Field(gt=0)
+    role_id: int = Field(gt=0)
+    due_date: date
     status_id: int = Field(gt=0)
 
 
@@ -413,6 +425,51 @@ def get_measures():
             """)).mappings().all()
         return [jsonable(row) for row in rows]
     except SQLAlchemyError:
+        raise db_error()
+
+
+@app.post("/api/measures", status_code=201)
+def create_measure(payload: MeasureInput, request: Request):
+    """Create a measure only after the user explicitly selects its cause."""
+    require_write_access(request)
+    measure_text = payload.text.strip()
+    if not measure_text:
+        raise HTTPException(422, "Укажите описание мероприятия")
+    try:
+        with engine.begin() as conn:
+            if not conn.execute(text("SELECT 1 FROM causes WHERE id=:id"), {"id": payload.cause_id}).first():
+                raise HTTPException(422, "Неизвестная причина")
+            if not conn.execute(text("SELECT 1 FROM areas WHERE id=:id"), {"id": payload.area_id}).first():
+                raise HTTPException(422, "Неизвестный участок")
+            if not conn.execute(text("SELECT 1 FROM roles WHERE id=:id"), {"id": payload.role_id}).first():
+                raise HTTPException(422, "Неизвестная ответственная роль")
+            if not conn.execute(text("SELECT 1 FROM measure_statuses WHERE id=:id"), {"id": payload.status_id}).first():
+                raise HTTPException(422, "Неизвестный статус мероприятия")
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('quality:measure-code'))"))
+            next_code = conn.execute(text("""
+                SELECT COALESCE(MAX(CASE WHEN code ~ '^[0-9]+$' THEN code::integer END),0)+1
+                FROM measures
+            """)).scalar_one()
+            code = f"{next_code:03d}"
+            measure_id = conn.execute(text("""
+                INSERT INTO measures (code,text,area_id,role_id,due_date,status_id)
+                VALUES (:code,:text,:area_id,:role_id,:due_date,:status_id)
+                RETURNING id
+            """), {
+                "code": code, "text": measure_text, "area_id": payload.area_id,
+                "role_id": payload.role_id, "due_date": payload.due_date,
+                "status_id": payload.status_id,
+            }).scalar_one()
+            conn.execute(text("""
+                INSERT INTO measure_causes (measure_id,cause_id)
+                VALUES (:measure_id,:cause_id)
+            """), {"measure_id": measure_id, "cause_id": payload.cause_id})
+            return {"id": measure_id, "code": code}
+    except IntegrityError:
+        raise HTTPException(409, "Мероприятие конфликтует с ограничением базы данных")
+    except SQLAlchemyError as exc:
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "42501":
+            raise HTTPException(503, "У пользователя приложения не настроены права создания мероприятий.")
         raise db_error()
 
 
